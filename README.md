@@ -1,14 +1,21 @@
 # AdBlock Traffic Tracker
 
-A lightweight, high-performance WordPress plugin designed to detect AdBlock users, track unique sessions and pageviews, and send automated daily email reports to the site administrator - all without relying on external third-party services.
+A lightweight, high-performance WordPress plugin that detects AdBlock usage, tracks unique sessions and pageviews, and generates automated daily traffic reports. It independently tracks human visitors, traditional bots, and AI crawlers without relying on external third-party services.
 
 ## Features
 
 - **Reliable IP Detection:** Supports Cloudflare and standard proxy headers.
-- **Smart Bot & Admin Filtering:** Automatically excludes known crawlers, bots, and logged-in administrators from skewing statistics.
-- **AJAX-Based Tracking:** Asynchronously tracks pageviews and unique sessions via lightweight JavaScript.
-- **Admin Dashboard Widget:** View real-time statistics, percentage breakdowns, and manage an excluded IP list directly from your WordPress dashboard.
-- **Automated Daily Reports:** Built-in WP-Cron system sends a summary report straight to the site admin email.
+- **Separate Traffic Tracking:** Tracks unique sessions and pageviews for human visitors, traditional bots, and AI crawlers independently.
+- **AI Crawler Detection:** Recognizes popular AI crawlers such as GPTBot, OAI-SearchBot, ClaudeBot, and PerplexityBot.
+- **Accurate Human Statistics:** Excludes recognized bots and logged-in administrators from human visitor and AdBlock statistics.
+- **AdBlock Detection:** Detects AdBlock usage among human visitors and calculates blocking percentages for sessions and pageviews.
+- **AJAX-Based Human Tracking:** Asynchronously tracks human sessions and pageviews using lightweight JavaScript.
+- **Server-Side Bot Tracking:** Records bot sessions and pageviews without requiring JavaScript.
+- **Admin Dashboard Widget:** Displays traffic breakdowns, AdBlock percentages, and combined statistics directly in the WordPress dashboard.
+- **IP Exclusion Management:** Easily add and remove excluded IP addresses to keep internal traffic out of statistics.
+- **Automated Daily Reports:** Uses built-in WP-Cron to send detailed traffic reports to the site administrator via email.
+- **Statistics Management:** Reset all traffic counters while preserving the excluded IP list.
+- **Privacy-Friendly:** Stores statistics locally in WordPress without external analytics services.
 
 ## Installation
 
