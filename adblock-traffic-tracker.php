@@ -703,6 +703,13 @@ final class Traffic_Adblock_Statistics {
         if (!current_user_can('manage_options')) {
             return;
         }
+		
+		// Dashboard button spacing
+		echo '<style>
+			#my_adblock_stats_widget .button {
+				margin-bottom: 10px;
+			}
+		</style>';
 
         wp_add_dashboard_widget(
 
