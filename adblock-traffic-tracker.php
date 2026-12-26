@@ -3,7 +3,7 @@
  * Plugin Name:       AdBlock Traffic Tracker
  * Plugin URI:        https://github.com/markovobren/adblock-traffic-tracker
  * Description:       A lightweight WordPress plugin that tracks unique sessions and pageviews for human visitors, traditional bots, and AI crawlers separately, detects AdBlock usage, and sends automated daily traffic reports.
- * Version:           3.0.0
+ * Version:           3.1.0
  * Author:            Obren Markov
  * Author URI:        https://github.com/markovobren
  * License:           GPL v2 or later
@@ -12,1191 +12,1095 @@
  * Domain Path:       /languages
  */
 
-// Exit if accessed directly.
-if ( ! defined( 'ABSPATH' ) ) {
-    exit;
+if (!defined('ABSPATH')) {
+    return;
 }
 
-// ==========================================
-// 0. HELPERS
-// ==========================================
+final class Traffic_Adblock_Statistics {
 
-function my_get_user_ip() {
-    if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
-        return $_SERVER['HTTP_CF_CONNECTING_IP'];
-    } elseif (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-        $ip_list = explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']);
-        return trim($ip_list[0]);
-    }
+    const CRON = 'my_adblock_daily_email_event';
 
-    return isset($_SERVER['REMOTE_ADDR'])
-        ? $_SERVER['REMOTE_ADDR']
-        : '';
-}
-
-
-// Check excluded IP addresses
-function my_adblock_ip_excluded() {
-    $blocked_ips = get_option('adblock_excluded_ips', array());
-
-    return is_array($blocked_ips)
-        && in_array(my_get_user_ip(), $blocked_ips);
-}
-
-
-// Classify traffic:
-// human   = regular visitor
-// bot     = traditional crawler / automated client
-// ai_bot  = AI crawler / AI assistant
-function my_get_traffic_type() {
-
-    $ua = isset($_SERVER['HTTP_USER_AGENT'])
-        ? strtolower($_SERVER['HTTP_USER_AGENT'])
-        : '';
-
-    // AI bots must be checked FIRST
-    $ai_bots = array(
-        'gptbot',
-        'chatgpt-user',
-        'oai-searchbot',
-        'claudebot',
-        'claude-user',
-        'claude-searchbot',
-        'anthropic-ai',
-        'perplexitybot',
-        'perplexity-user',
-        'google-extended',
-        'googleother',
-        'google-cloudvertexbot',
-        'bytespider',
-        'amazonbot',
-        'applebot-extended',
-        'meta-externalagent',
-        'meta-externalfetcher',
-        'facebookbot',
-        'cohere-ai',
-        'cohere-training-data-crawler',
-        'ai2bot',
-        'allenai',
-        'diffbot',
-        'timpibot',
-        'omgili',
-        'img2dataset',
-        'ccbot',
-        'duckassistbot',
-        'youbot',
-        'petalbot',
-        'kagibot',
-        'mistralai-user',
-        'cursor',
-        'genspark',
-        'manus'
+    const OPTIONS = array(
+        'adblock_session_total',
+        'adblock_session_blocked',
+        'adblock_pv_total',
+        'adblock_pv_blocked',
+        'adblock_normal_bot_sessions',
+        'adblock_normal_bot_pv',
+        'adblock_ai_bot_sessions',
+        'adblock_ai_bot_pv'
     );
 
-    foreach ($ai_bots as $bot) {
-        if (strpos($ua, $bot) !== false) {
-            return 'ai_bot';
-        }
+    // ==========================================
+    // 1. INITIALIZATION
+    // ==========================================
+
+    public static function init() {
+
+        add_action('init', array(__CLASS__, 'schedule'));
+
+        add_action(
+            self::CRON,
+            array(__CLASS__, 'automatic_report')
+        );
+
+        add_action(
+            'template_redirect',
+            array(__CLASS__, 'bot_pageview'),
+            1
+        );
+
+        add_action(
+            'wp_footer',
+            array(__CLASS__, 'visitor_script')
+        );
+
+        add_action(
+            'wp_ajax_log_adblock_stats',
+            array(__CLASS__, 'visitor_log')
+        );
+
+        add_action(
+            'wp_ajax_nopriv_log_adblock_stats',
+            array(__CLASS__, 'visitor_log')
+        );
+
+        add_action(
+            'wp_dashboard_setup',
+            array(__CLASS__, 'dashboard')
+        );
+
+        add_action(
+            'admin_post_traffic_adblock_settings',
+            array(__CLASS__, 'settings')
+        );
     }
 
-    // Traditional bots and automated clients
-    $normal_bots = array(
-        'bot',
-        'crawl',
-        'slurp',
-        'spider',
-        'mediapartners',
-        'lighthouse',
-        'facebookexternalhit',
-        'whatsapp',
-        'twitterbot',
-        'telegrambot',
-        'bingpreview',
-        'headlesschrome',
-        'puppeteer',
-        'selenium',
-        'yandexbot',
-        'duckduckbot',
-        'baiduspider'
-    );
+    // ==========================================
+    // 2. AUTOMATIC EMAIL SCHEDULING
+    // ==========================================
 
-    // Preserve original behavior for missing User-Agent
-    if ($ua === '') {
-        return 'bot';
-    }
+    public static function schedule() {
 
-    foreach ($normal_bots as $bot) {
-        if (strpos($ua, $bot) !== false) {
-            return 'bot';
-        }
-    }
+        if (!get_option('adblock_auto_email_enabled', 1)) {
 
-    return 'human';
-}
+            if (wp_next_scheduled(self::CRON)) {
+                wp_clear_scheduled_hook(self::CRON);
+            }
 
-
-// Compatibility with existing function
-function my_is_bot() {
-    return my_get_traffic_type() !== 'human';
-}
-
-
-// Initialize measurement date
-function my_adblock_init_date() {
-    if (!get_option('adblock_stat_start_date')) {
-        update_option('adblock_stat_start_date', current_time('mysql'));
-    }
-}
-
-
-// Increment a stored counter
-function my_adblock_increment($option, $amount = 1) {
-    $value = (int) get_option($option, 0);
-    update_option($option, $value + $amount);
-}
-
-
-// ==========================================
-// 1. SERVER-SIDE BOT TRACKING
-// ==========================================
-
-// Track bots on front-end page requests
-add_action('template_redirect', 'my_log_bot_traffic', 1);
-
-function my_log_bot_traffic() {
-
-    // Exclude administrative and non-page requests
-    if (
-        is_admin() ||
-        wp_doing_ajax() ||
-        wp_doing_cron() ||
-        is_feed() ||
-        is_robots() ||
-        is_trackback() ||
-        (defined('REST_REQUEST') && REST_REQUEST)
-    ) {
-        return;
-    }
-
-    // Count only GET requests
-    if (
-        !isset($_SERVER['REQUEST_METHOD']) ||
-        $_SERVER['REQUEST_METHOD'] !== 'GET'
-    ) {
-        return;
-    }
-
-    // Preserve admin exclusion
-    if (current_user_can('manage_options')) {
-        return;
-    }
-
-    // Preserve excluded IP functionality
-    if (my_adblock_ip_excluded()) {
-        return;
-    }
-
-    $type = my_get_traffic_type();
-
-    // Only bots are processed here
-    if ($type === 'human') {
-        return;
-    }
-
-    my_adblock_init_date();
-
-    // Separate counters for traditional and AI bots
-    $prefix = ($type === 'ai_bot')
-        ? 'adblock_ai_bot'
-        : 'adblock_normal_bot';
-
-    // Every qualifying request = one pageview
-    my_adblock_increment($prefix . '_pv');
-
-    // Session identifier based on IP and User-Agent
-    // Only a hashed identifier is stored in the transient
-    $ip = my_get_user_ip();
-
-    $ua = isset($_SERVER['HTTP_USER_AGENT'])
-        ? $_SERVER['HTTP_USER_AGENT']
-        : '';
-
-    $session_key = 'my_bot_sess_' . md5(
-        $type . '|' . $ip . '|' . $ua
-    );
-
-    // A new session starts after 30 minutes of inactivity
-    if (get_transient($session_key) === false) {
-        my_adblock_increment($prefix . '_sessions');
-    }
-
-    // Refresh inactivity timer on every request
-    set_transient(
-        $session_key,
-        1,
-        30 * MINUTE_IN_SECONDS
-    );
-}
-
-
-// ==========================================
-// 2. HUMAN ADBLOCK DETECTOR
-// ==========================================
-
-add_action('wp_head', 'my_adblock_detector_script');
-
-function my_adblock_detector_script() {
-
-    // Bots never receive the tracking script
-    if (my_is_bot()) {
-        return;
-    }
-
-    // Exclude logged-in administrators
-    if (current_user_can('manage_options')) {
-        return;
-    }
-
-    // Exclude listed IP addresses
-    if (my_adblock_ip_excluded()) {
-        return;
-    }
-
-    ?>
-
-    <script>
-    (function() {
-
-        // Preserve the existing no_stats test parameter
-        if (window.location.search.indexOf('no_stats=1') !== -1) {
-            sessionStorage.setItem('ignore_adblock_tracking', '1');
-        }
-
-        if (sessionStorage.getItem('ignore_adblock_tracking') === '1') {
             return;
         }
 
-        function detectAdBlock() {
+        if (!wp_next_scheduled(self::CRON)) {
 
-            var bait = document.createElement('div');
-
-            bait.className =
-                'pub_300x250 pub_300x250m media-ad ad-zone ad-space ad_unit';
-
-            bait.style.width = '1px';
-            bait.style.height = '1px';
-            bait.style.position = 'absolute';
-            bait.style.left = '-9999px';
-
-            document.body.appendChild(bait);
-
-            window.setTimeout(function() {
-
-                var isBlocked = false;
-
-                if (
-                    bait.offsetParent === null ||
-                    bait.offsetHeight === 0 ||
-                    bait.offsetLeft === 0 ||
-                    bait.clientWidth === 0 ||
-                    bait.clientHeight === 0
-                ) {
-                    isBlocked = true;
-                }
-
-                if (window.getComputedStyle !== undefined) {
-
-                    var baitStyle = window.getComputedStyle(bait, null);
-
-                    if (
-                        baitStyle &&
-                        (
-                            baitStyle.getPropertyValue('display') === 'none' ||
-                            baitStyle.getPropertyValue('visibility') === 'hidden'
-                        )
-                    ) {
-                        isBlocked = true;
-                    }
-                }
-
-                if (bait.parentNode) {
-                    bait.parentNode.removeChild(bait);
-                }
-
-                var isNewSession = !sessionStorage.getItem(
-                    'adblock_session_checked'
-                );
-
-                if (isNewSession) {
-                    sessionStorage.setItem('adblock_session_checked', '1');
-                }
-
-                var xhr = new XMLHttpRequest();
-
-                xhr.open(
-                    'POST',
-                    <?php echo wp_json_encode(admin_url('admin-ajax.php')); ?>,
-                    true
-                );
-
-                xhr.setRequestHeader(
-                    'Content-Type',
-                    'application/x-www-form-urlencoded'
-                );
-
-                xhr.send(
-                    'action=log_adblock_stats' +
-                    '&blocked=' + (isBlocked ? '1' : '0') +
-                    '&is_session=' + (isNewSession ? '1' : '0')
-                );
-
-            }, 300);
-        }
-
-        // wp_head may run before document.body exists
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', detectAdBlock);
-        } else {
-            detectAdBlock();
-        }
-
-    })();
-    </script>
-
-    <?php
-}
-
-
-// ==========================================
-// 3. HUMAN AJAX STATISTICS
-// ==========================================
-
-add_action(
-    'wp_ajax_log_adblock_stats',
-    'my_log_adblock_stats'
-);
-
-add_action(
-    'wp_ajax_nopriv_log_adblock_stats',
-    'my_log_adblock_stats'
-);
-
-function my_log_adblock_stats() {
-
-    // Never count bots as human visitors
-    if (my_is_bot()) {
-        wp_send_json_success();
-    }
-
-    // Exclude administrators
-    if (current_user_can('manage_options')) {
-        wp_send_json_success();
-    }
-
-    // Exclude listed IPs
-    if (my_adblock_ip_excluded()) {
-        wp_send_json_success();
-    }
-
-    $is_blocked = isset($_POST['blocked'])
-        && $_POST['blocked'] === '1';
-
-    $is_session = isset($_POST['is_session'])
-        && $_POST['is_session'] === '1';
-
-    my_adblock_init_date();
-
-    // Human pageviews
-    my_adblock_increment('adblock_pv_total');
-
-    if ($is_blocked) {
-        my_adblock_increment('adblock_pv_blocked');
-    }
-
-    // Human sessions
-    if ($is_session) {
-
-        my_adblock_increment('adblock_session_total');
-
-        if ($is_blocked) {
-            my_adblock_increment('adblock_session_blocked');
+            wp_schedule_event(
+                time() + DAY_IN_SECONDS,
+                'daily',
+                self::CRON
+            );
         }
     }
 
-    wp_send_json_success();
-}
+    // ==========================================
+    // 3. IP ADDRESS DETECTION
+    // ==========================================
 
+    private static function ip() {
 
-// ==========================================
-// 4. SHARED STATISTICS
-// ==========================================
+        if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
+            return $_SERVER['HTTP_CF_CONNECTING_IP'];
+        }
 
-function my_adblock_get_stats() {
+        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
 
-    return array(
+            $parts = explode(
+                ',',
+                $_SERVER['HTTP_X_FORWARDED_FOR']
+            );
 
-        // Human visitors
-        'human_sessions' => (int) get_option(
-            'adblock_session_total', 0
-        ),
+            return trim($parts[0]);
+        }
 
-        'human_sessions_blocked' => (int) get_option(
-            'adblock_session_blocked', 0
-        ),
+        return isset($_SERVER['REMOTE_ADDR'])
+            ? $_SERVER['REMOTE_ADDR']
+            : '';
+    }
 
-        'human_pv' => (int) get_option(
-            'adblock_pv_total', 0
-        ),
+    // ==========================================
+    // 4. EXCLUDED IP ADDRESSES
+    // ==========================================
 
-        'human_pv_blocked' => (int) get_option(
-            'adblock_pv_blocked', 0
-        ),
+    private static function excluded() {
 
-        // Traditional bots
-        'bot_sessions' => (int) get_option(
-            'adblock_normal_bot_sessions', 0
-        ),
-
-        'bot_pv' => (int) get_option(
-            'adblock_normal_bot_pv', 0
-        ),
-
-        // AI bots
-        'ai_sessions' => (int) get_option(
-            'adblock_ai_bot_sessions', 0
-        ),
-
-        'ai_pv' => (int) get_option(
-            'adblock_ai_bot_pv', 0
-        ),
-
-        'start_date' => get_option(
-            'adblock_stat_start_date'
-        )
-    );
-}
-
-
-function my_adblock_percent($part, $total) {
-
-    return $total > 0
-        ? round(($part / $total) * 100, 1)
-        : 0;
-}
-
-
-// ==========================================
-// 5. DAILY EMAIL CRON
-// ==========================================
-
-add_action('wp', 'my_adblock_schedule_cron');
-
-function my_adblock_schedule_cron() {
-
-    if (!wp_next_scheduled('my_adblock_daily_email_event')) {
-
-        wp_schedule_event(
-            time(),
-            'daily',
-            'my_adblock_daily_email_event'
+        $ips = get_option(
+            'adblock_excluded_ips',
+            array()
         );
-    }
-}
 
-
-add_action(
-    'my_adblock_daily_email_event',
-    'my_adblock_send_daily_email'
-);
-
-function my_adblock_send_daily_email() {
-
-    $s = my_adblock_get_stats();
-
-    $to = get_option('admin_email');
-
-    $subject = '📊 Daily Traffic Report - '
-        . get_bloginfo('name');
-
-    // Human AdBlock percentages
-    $sess_pct = my_adblock_percent(
-        $s['human_sessions_blocked'],
-        $s['human_sessions']
-    );
-
-    $pv_pct = my_adblock_percent(
-        $s['human_pv_blocked'],
-        $s['human_pv']
-    );
-
-    $sess_passed = $s['human_sessions']
-        - $s['human_sessions_blocked'];
-
-    $pv_passed = $s['human_pv']
-        - $s['human_pv_blocked'];
-
-    // Combined traffic totals
-    $all_sessions = $s['human_sessions']
-        + $s['bot_sessions']
-        + $s['ai_sessions'];
-
-    $all_pv = $s['human_pv']
-        + $s['bot_pv']
-        + $s['ai_pv'];
-
-    $formatted_date = $s['start_date']
-        ? date_i18n(
-            'j F Y, H:i',
-            strtotime($s['start_date'])
-        )
-        : 'N/A';
-
-    $message = "Hello,\n\n";
-
-    $message .= "Traffic report for "
-        . get_bloginfo('name') . "\n\n";
-
-    $message .= "Measurement period\n";
-    $message .= "From: " . $formatted_date . "\n";
-    $message .= "To: "
-        . current_time('j F Y, H:i') . "\n";
-
-    $message .= "----------------------------------------\n\n";
-
-    // 1. Human visitors
-    $message .= "1. HUMAN VISITORS\n\n";
-
-    $message .= "Unique sessions\n";
-
-    $message .= "- Total: "
-        . number_format($s['human_sessions']) . "\n";
-
-    $message .= "- With AdBlock: "
-        . number_format($s['human_sessions_blocked'])
-        . " (" . $sess_pct . "%)\n";
-
-    $message .= "- Without AdBlock: "
-        . number_format($sess_passed) . "\n\n";
-
-    $message .= "Pageviews\n";
-
-    $message .= "- Total: "
-        . number_format($s['human_pv']) . "\n";
-
-    $message .= "- With AdBlock: "
-        . number_format($s['human_pv_blocked'])
-        . " (" . $pv_pct . "%)\n";
-
-    $message .= "- Without AdBlock: "
-        . number_format($pv_passed) . "\n\n";
-
-    $message .= "----------------------------------------\n\n";
-
-    // 2. Traditional bots
-    $message .= "2. TRADITIONAL BOTS\n\n";
-
-    $message .= "- Unique sessions: "
-        . number_format($s['bot_sessions']) . "\n";
-
-    $message .= "- Pageviews: "
-        . number_format($s['bot_pv']) . "\n\n";
-
-    $message .= "----------------------------------------\n\n";
-
-    // 3. AI bots
-    $message .= "3. AI BOTS\n\n";
-
-    $message .= "- Unique sessions: "
-        . number_format($s['ai_sessions']) . "\n";
-
-    $message .= "- Pageviews: "
-        . number_format($s['ai_pv']) . "\n\n";
-
-    $message .= "----------------------------------------\n\n";
-
-    // 4. Combined summary
-    $message .= "4. ALL TRAFFIC SUMMARY\n\n";
-
-    $message .= "- Human sessions: "
-        . number_format($s['human_sessions']) . "\n";
-
-    $message .= "- Traditional bot sessions: "
-        . number_format($s['bot_sessions']) . "\n";
-
-    $message .= "- AI bot sessions: "
-        . number_format($s['ai_sessions']) . "\n";
-
-    $message .= "- All sessions: "
-        . number_format($all_sessions) . "\n\n";
-
-    $message .= "- Human pageviews: "
-        . number_format($s['human_pv']) . "\n";
-
-    $message .= "- Traditional bot pageviews: "
-        . number_format($s['bot_pv']) . "\n";
-
-    $message .= "- AI bot pageviews: "
-        . number_format($s['ai_pv']) . "\n";
-
-    $message .= "- All pageviews: "
-        . number_format($all_pv) . "\n\n";
-
-    $message .= "----------------------------------------\n";
-
-    $message .= "This report was automatically generated "
-        . "by your WordPress site.\n";
-
-    return wp_mail($to, $subject, $message);
-}
-
-
-// ==========================================
-// 6. RESET ALL STATISTICS
-// ==========================================
-
-function my_adblock_reset_all_stats() {
-
-    $options = array(
-
-        // Human visitors
-        'adblock_pv_total',
-        'adblock_pv_blocked',
-        'adblock_session_total',
-        'adblock_session_blocked',
-
-        // Traditional bots
-        'adblock_normal_bot_pv',
-        'adblock_normal_bot_sessions',
-
-        // AI bots
-        'adblock_ai_bot_pv',
-        'adblock_ai_bot_sessions'
-    );
-
-    foreach ($options as $option) {
-        update_option($option, 0);
+        return current_user_can('manage_options')
+            || (
+                is_array($ips)
+                && in_array(self::ip(), $ips, true)
+            );
     }
 
-    update_option(
-        'adblock_stat_start_date',
-        current_time('mysql')
-    );
+    // ==========================================
+    // 5. TRAFFIC CLASSIFICATION
+    // ==========================================
 
-    // Excluded IP addresses are intentionally preserved
-}
+    private static function traffic_type() {
 
+        $ua = strtolower(
+            isset($_SERVER['HTTP_USER_AGENT'])
+                ? $_SERVER['HTTP_USER_AGENT']
+                : ''
+        );
 
-// ==========================================
-// 7. DASHBOARD WIDGET
-// ==========================================
+        // AI crawlers
 
-add_action(
-    'wp_dashboard_setup',
-    'my_add_adblock_dashboard_widget'
-);
+        $ai = array(
+            'gptbot',
+            'chatgpt-user',
+            'oai-searchbot',
+            'claudebot',
+            'claude-user',
+            'claude-searchbot',
+            'anthropic-ai',
+            'perplexitybot',
+            'perplexity-user',
+            'google-extended',
+            'googleother',
+            'google-cloudvertexbot',
+            'bytespider',
+            'amazonbot',
+            'applebot-extended',
+            'meta-externalagent',
+            'meta-externalfetcher',
+            'facebookbot',
+            'cohere-ai',
+            'cohere-training-data-crawler',
+            'ai2bot',
+            'allenai',
+            'diffbot',
+            'timpibot',
+            'omgili',
+            'img2dataset',
+            'ccbot',
+            'duckassistbot',
+            'youbot',
+            'petalbot',
+            'kagibot',
+            'mistralai-user',
+            'cursor',
+            'genspark',
+            'manus'
+        );
 
-function my_add_adblock_dashboard_widget() {
+        foreach ($ai as $token) {
 
-    if (!current_user_can('manage_options')) {
-        return;
-    }
-
-    wp_add_dashboard_widget(
-        'my_adblock_stats_widget',
-        '📊 Traffic & AdBlock Statistics',
-        'my_adblock_stats_widget_content'
-    );
-}
-
-
-// Small reusable dashboard card
-function my_adblock_stat_card($label, $value, $background) {
-
-    ?>
-
-    <div style="
-        flex:1;
-        min-width:90px;
-        background:<?php echo esc_attr($background); ?>;
-        padding:10px 6px;
-        border:1px solid #dcdcde;
-        border-radius:4px;
-        text-align:center;
-    ">
-
-        <span style="
-            display:block;
-            font-size:10px;
-            text-transform:uppercase;
-            color:#50575e;
-        ">
-            <?php echo esc_html($label); ?>
-        </span>
-
-        <strong style="
-            display:block;
-            font-size:17px;
-            color:#1d2327;
-        ">
-            <?php echo esc_html(number_format($value)); ?>
-        </strong>
-
-    </div>
-
-    <?php
-}
-
-
-function my_adblock_stats_widget_content() {
-
-    if (!current_user_can('manage_options')) {
-        return;
-    }
-
-    $current_ip = my_get_user_ip();
-
-    $blocked_ips = get_option(
-        'adblock_excluded_ips',
-        array()
-    );
-
-    if (!is_array($blocked_ips)) {
-        $blocked_ips = array();
-    }
-
-    $notice = '';
-
-    // Process dashboard actions
-    if (
-        isset($_SERVER['REQUEST_METHOD']) &&
-        $_SERVER['REQUEST_METHOD'] === 'POST' &&
-        isset($_POST['my_adblock_nonce']) &&
-        wp_verify_nonce(
-            sanitize_text_field(
-                wp_unslash($_POST['my_adblock_nonce'])
-            ),
-            'my_adblock_dashboard'
-        )
-    ) {
-
-        // Add current IP
-        if (isset($_POST['add_current_ip'])) {
-
-            if (
-                !empty($current_ip) &&
-                !in_array($current_ip, $blocked_ips)
-            ) {
-
-                $blocked_ips[] = $current_ip;
-
-                update_option(
-                    'adblock_excluded_ips',
-                    $blocked_ips
-                );
-
-                $notice = 'Current IP added to excluded list.';
+            if (strpos($ua, $token) !== false) {
+                return 'ai';
             }
         }
 
-        // Remove individual IP
-        if (isset($_POST['remove_ip'])) {
+        // Traditional bots and automated clients
 
-            $ip_to_remove = sanitize_text_field(
-                wp_unslash($_POST['remove_ip'])
-            );
+        $bots = array(
+            'bot',
+            'crawl',
+            'spider',
+            'slurp',
+            'mediapartners',
+            'lighthouse',
+            'facebookexternalhit',
+            'whatsapp',
+            'bingpreview',
+            'headlesschrome',
+            'puppeteer',
+            'selenium',
+            'python-requests',
+            'python-urllib',
+            'curl/',
+            'wget/',
+            'go-http-client',
+            'axios/',
+            'node-fetch',
+            'httpclient'
+        );
 
-            $blocked_ips = array_values(
-                array_diff(
-                    $blocked_ips,
-                    array($ip_to_remove)
-                )
-            );
+        if ($ua === '') {
+            return 'bot';
+        }
+
+        foreach ($bots as $token) {
+
+            if (strpos($ua, $token) !== false) {
+                return 'bot';
+            }
+        }
+
+        return 'human';
+    }
+
+    // ==========================================
+    // 6. COUNTER MANAGEMENT
+    // ==========================================
+
+    private static function increment($key) {
+
+        update_option(
+            $key,
+            (int) get_option($key, 0) + 1,
+            false
+        );
+
+        if (!get_option('adblock_stat_start_date')) {
 
             update_option(
-                'adblock_excluded_ips',
-                $blocked_ips
+                'adblock_stat_start_date',
+                current_time('mysql'),
+                false
             );
-
-            $notice = 'IP address removed.';
-        }
-
-        // Reset all counters
-        if (isset($_POST['reset_adblock_stats'])) {
-
-            my_adblock_reset_all_stats();
-
-            $notice = 'All statistics have been reset.';
-        }
-
-        // Send test report
-        if (isset($_POST['send_test_adblock_email'])) {
-
-            $sent = my_adblock_send_daily_email();
-
-            $notice = $sent
-                ? 'Report submitted to WordPress mail.'
-                : 'WordPress could not send the report.';
         }
     }
 
-    $s = my_adblock_get_stats();
+    // ==========================================
+    // 7. SERVER-SIDE BOT STATISTICS
+    // ==========================================
 
-    $sess_passed = $s['human_sessions']
-        - $s['human_sessions_blocked'];
+    public static function bot_pageview() {
 
-    $pv_passed = $s['human_pv']
-        - $s['human_pv_blocked'];
+        if (
+            is_admin()
+            || wp_doing_ajax()
+            || wp_doing_cron()
+            || is_feed()
+            || is_robots()
+            || is_trackback()
+            || !isset($_SERVER['REQUEST_METHOD'])
+            || $_SERVER['REQUEST_METHOD'] !== 'GET'
+            || self::excluded()
+        ) {
+            return;
+        }
 
-    $sess_pct = my_adblock_percent(
-        $s['human_sessions_blocked'],
-        $s['human_sessions']
-    );
+        $type = self::traffic_type();
 
-    $pv_pct = my_adblock_percent(
-        $s['human_pv_blocked'],
-        $s['human_pv']
-    );
+        if ($type === 'human') {
+            return;
+        }
 
-    $all_sessions = $s['human_sessions']
-        + $s['bot_sessions']
-        + $s['ai_sessions'];
+        $prefix = $type === 'ai'
+            ? 'adblock_ai_bot'
+            : 'adblock_normal_bot';
 
-    $all_pv = $s['human_pv']
-        + $s['bot_pv']
-        + $s['ai_pv'];
+        // Bot pageview
 
-    $formatted_date = $s['start_date']
-        ? date_i18n(
-            'j F Y, H:i',
-            strtotime($s['start_date'])
-        )
-        : 'Not recorded';
+        self::increment($prefix . '_pv');
 
-    $is_current_ip_blocked = in_array(
-        $current_ip,
-        $blocked_ips
-    );
+        // Estimated bot session
 
-    ?>
+        $ua = isset($_SERVER['HTTP_USER_AGENT'])
+            ? $_SERVER['HTTP_USER_AGENT']
+            : '';
 
-    <div style="font-size:13px;line-height:1.5;">
+        $key = 'tab_bot_' . hash(
+            'sha256',
+            $type . '|' . self::ip() . '|' . $ua
+        );
 
-        <?php if ($notice): ?>
+        if (get_transient($key) === false) {
 
-            <div class="notice notice-success inline">
-                <p><?php echo esc_html($notice); ?></p>
-            </div>
-
-        <?php endif; ?>
-
-        <div style="
-            background:#f0f6fc;
-            border-left:4px solid #72aee6;
-            padding:8px 12px;
-            margin-bottom:15px;
-        ">
-
-            <strong>Tracking active since:</strong>
-
-            <?php echo esc_html($formatted_date); ?>
-
-        </div>
-
-
-        <!-- HUMAN VISITORS -->
-
-        <h3 style="margin:12px 0;">
-            1. Human Visitors
-        </h3>
-
-        <h4>Unique Sessions</h4>
-
-        <div style="display:flex;gap:8px;">
-
-            <?php
-            my_adblock_stat_card(
-                'Total',
-                $s['human_sessions'],
-                '#f6f7f7'
+            self::increment(
+                $prefix . '_sessions'
             );
+        }
 
-            my_adblock_stat_card(
-                'AdBlock',
-                $s['human_sessions_blocked'],
-                '#fcf0f1'
-            );
+        // Refresh 30-minute inactivity window
 
-            my_adblock_stat_card(
-                'No Block',
-                $sess_passed,
-                '#f0f8f1'
-            );
-            ?>
+        set_transient(
+            $key,
+            1,
+            30 * MINUTE_IN_SECONDS
+        );
+    }
 
-        </div>
+    // ==========================================
+    // 8. HUMAN VISITOR TRACKING
+    // ==========================================
 
-        <p style="text-align:right;">
-            AdBlock sessions:
-            <strong><?php echo esc_html($sess_pct); ?>%</strong>
-        </p>
+    public static function visitor_script() {
 
+        if (
+            self::excluded()
+            || self::traffic_type() !== 'human'
+        ) {
+            return;
+        }
 
-        <h4>Pageviews</h4>
+        ?>
 
-        <div style="display:flex;gap:8px;">
+        <script>
+        (function () {
 
-            <?php
-            my_adblock_stat_card(
-                'Total',
-                $s['human_pv'],
-                '#f6f7f7'
-            );
+            function start() {
 
-            my_adblock_stat_card(
-                'AdBlock',
-                $s['human_pv_blocked'],
-                '#fcf0f1'
-            );
+                // Ignore tracking during test sessions
 
-            my_adblock_stat_card(
-                'No Block',
-                $pv_passed,
-                '#f0f8f1'
-            );
-            ?>
+                try {
 
-        </div>
+                    if (
+                        new URLSearchParams(
+                            location.search
+                        ).get('no_stats') === '1'
+                    ) {
 
-        <p style="text-align:right;">
-            AdBlock pageviews:
-            <strong><?php echo esc_html($pv_pct); ?>%</strong>
-        </p>
+                        sessionStorage.setItem(
+                            'ignore_adblock_tracking',
+                            '1'
+                        );
+                    }
 
+                    if (
+                        sessionStorage.getItem(
+                            'ignore_adblock_tracking'
+                        ) === '1'
+                    ) {
+                        return;
+                    }
 
-        <hr>
+                } catch (e) {
+                    return;
+                }
 
+                // AdBlock detection
 
-        <!-- TRADITIONAL BOTS -->
+                var bait = document.createElement('div');
 
-        <h3>2. Traditional Bots</h3>
+                bait.className =
+                    'pub_300x250 pub_300x250m media-ad ad-zone ad-space ad_unit';
 
-        <div style="display:flex;gap:8px;">
+                bait.style.cssText =
+                    'width:1px;height:1px;position:absolute;left:-9999px;';
 
-            <?php
-            my_adblock_stat_card(
-                'Unique Sessions',
-                $s['bot_sessions'],
-                '#fff8e5'
-            );
+                document.body.appendChild(bait);
 
-            my_adblock_stat_card(
-                'Pageviews',
-                $s['bot_pv'],
-                '#fff8e5'
-            );
-            ?>
+                setTimeout(function () {
 
-        </div>
+                    var blocked =
+                        !bait.offsetParent
+                        || !bait.clientWidth
+                        || !bait.clientHeight
+                        || getComputedStyle(bait).display === 'none'
+                        || getComputedStyle(bait).visibility === 'hidden';
 
+                    bait.remove();
 
-        <hr>
+                    // Human session inactivity window
 
+                    var now = Date.now();
+                    var last = 0;
 
-        <!-- AI BOTS -->
+                    try {
 
-        <h3>3. AI Bots</h3>
+                        last = Number(
+                            localStorage.getItem(
+                                'tab_last_activity'
+                            ) || 0
+                        );
 
-        <div style="display:flex;gap:8px;">
+                    } catch (e) {
 
-            <?php
-            my_adblock_stat_card(
-                'Unique Sessions',
-                $s['ai_sessions'],
-                '#f0f0ff'
-            );
+                        try {
 
-            my_adblock_stat_card(
-                'Pageviews',
-                $s['ai_pv'],
-                '#f0f0ff'
-            );
-            ?>
+                            last = Number(
+                                sessionStorage.getItem(
+                                    'tab_last_activity'
+                                ) || 0
+                            );
 
-        </div>
+                        } catch (ignored) {}
+                    }
 
+                    var fresh =
+                        !last
+                        || now - last >= 30 * 60 * 1000
+                        || now < last;
 
-        <hr>
+                    var store = function () {
 
+                        try {
 
-        <!-- ALL TRAFFIC -->
+                            localStorage.setItem(
+                                'tab_last_activity',
+                                String(now)
+                            );
 
-        <h3>4. All Traffic Summary</h3>
+                        } catch (e) {
 
-        <div style="display:flex;gap:8px;">
+                            try {
 
-            <?php
-            my_adblock_stat_card(
-                'All Sessions',
-                $all_sessions,
-                '#f6f7f7'
-            );
-
-            my_adblock_stat_card(
-                'All Pageviews',
-                $all_pv,
-                '#f6f7f7'
-            );
-            ?>
-
-        </div>
-
-
-        <hr>
-
-
-        <!-- EXCLUDED IP ADDRESSES -->
-
-        <h3>5. Excluded IP Addresses</h3>
-
-        <div style="
-            background:#f6f7f7;
-            border:1px solid #dcdcde;
-            padding:12px;
-            border-radius:4px;
-        ">
-
-            <p>
-
-                Current IP:
-
-                <strong>
-                    <?php echo esc_html($current_ip); ?>
-                </strong>
-
-            </p>
-
-            <?php if ($is_current_ip_blocked): ?>
-
-                <p style="color:#008a20;">
-                    ✓ Already excluded
-                </p>
-
-            <?php else: ?>
-
-                <form method="post">
-
-                    <?php
-                    wp_nonce_field(
-                        'my_adblock_dashboard',
-                        'my_adblock_nonce'
-                    );
-                    ?>
-
-                    <button
-                        type="submit"
-                        name="add_current_ip"
-                        value="1"
-                        class="button button-primary button-small"
-                    >
-                        Exclude my current IP
-                    </button>
-
-                </form>
-
-            <?php endif; ?>
-
-
-            <?php if (!empty($blocked_ips)): ?>
-
-                <h4>Excluded IPs</h4>
-
-                <ul>
-
-                    <?php foreach ($blocked_ips as $ip): ?>
-
-                        <li style="margin-bottom:8px;">
-
-                            <code>
-                                <?php echo esc_html($ip); ?>
-                            </code>
-
-                            <form
-                                method="post"
-                                style="display:inline;"
-                            >
-
-                                <?php
-                                wp_nonce_field(
-                                    'my_adblock_dashboard',
-                                    'my_adblock_nonce'
+                                sessionStorage.setItem(
+                                    'tab_last_activity',
+                                    String(now)
                                 );
-                                ?>
 
-                                <input
-                                    type="hidden"
-                                    name="remove_ip"
-                                    value="<?php echo esc_attr($ip); ?>"
-                                >
+                            } catch (ignored) {}
+                        }
+                    };
 
-                                <button
-                                    type="submit"
-                                    class="button button-small"
-                                    onclick="return confirm('Remove this IP address?');"
-                                >
-                                    Remove
-                                </button>
+                    var data = new URLSearchParams({
 
-                            </form>
+                        action: 'log_adblock_stats',
 
-                        </li>
+                        blocked: blocked ? '1' : '0',
 
-                    <?php endforeach; ?>
+                        is_session: fresh ? '1' : '0'
+                    });
 
-                </ul>
+                    fetch(
 
-            <?php endif; ?>
+                        <?php
+                        echo wp_json_encode(
+                            admin_url('admin-ajax.php')
+                        );
+                        ?>,
 
-        </div>
+                        {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            body: data,
+                            keepalive: true
+                        }
 
+                    ).then(function (r) {
 
-        <!-- ACTION BUTTONS -->
+                        return r.json();
 
-        <form method="post" style="
-            margin-top:15px;
-            display:flex;
-            gap:8px;
-            flex-wrap:wrap;
-        ">
+                    }).then(function (r) {
 
-            <?php
-            wp_nonce_field(
-                'my_adblock_dashboard',
-                'my_adblock_nonce'
+                        if (
+                            r.success
+                            && r.data
+                            && r.data.counted
+                        ) {
+                            store();
+                        }
+
+                    }).catch(function () {});
+
+                }, 300);
+            }
+
+            if (document.readyState === 'loading') {
+
+                document.addEventListener(
+                    'DOMContentLoaded',
+                    start
+                );
+
+            } else {
+
+                start();
+            }
+
+        })();
+        </script>
+
+        <?php
+    }
+
+    // ==========================================
+    // 9. HUMAN AJAX STATISTICS
+    // ==========================================
+
+    public static function visitor_log() {
+
+        if (
+            self::excluded()
+            || self::traffic_type() !== 'human'
+        ) {
+
+            wp_send_json_success(
+                array('counted' => false)
             );
-            ?>
+        }
 
-            <button
-                type="submit"
-                name="send_test_adblock_email"
-                value="1"
-                class="button button-small"
-            >
-                Send report now
-            </button>
+        // Human pageviews
 
-            <button
-                type="submit"
-                name="reset_adblock_stats"
-                value="1"
-                class="button button-small"
-                onclick="return confirm('Reset ALL traffic statistics? Excluded IPs will be preserved.');"
-            >
-                Reset all statistics
-            </button>
+        self::increment('adblock_pv_total');
 
-        </form>
+        if (
+            isset($_POST['blocked'])
+            && $_POST['blocked'] === '1'
+        ) {
 
-    </div>
+            self::increment(
+                'adblock_pv_blocked'
+            );
+        }
 
-    <?php
+        // Human sessions
+
+        if (
+            isset($_POST['is_session'])
+            && $_POST['is_session'] === '1'
+        ) {
+
+            self::increment(
+                'adblock_session_total'
+            );
+
+            if (
+                isset($_POST['blocked'])
+                && $_POST['blocked'] === '1'
+            ) {
+
+                self::increment(
+                    'adblock_session_blocked'
+                );
+            }
+        }
+
+        wp_send_json_success(
+            array('counted' => true)
+        );
+    }
+
+    // ==========================================
+    // 10. GET ALL STATISTICS
+    // ==========================================
+
+    private static function stats() {
+
+        $s = array();
+
+        foreach (self::OPTIONS as $key) {
+
+            $s[$key] = (int) get_option(
+                $key,
+                0
+            );
+        }
+
+        return $s;
+    }
+
+    // ==========================================
+    // 11. AUTOMATIC EMAIL REPORT
+    // ==========================================
+
+    public static function automatic_report() {
+
+        if (
+            get_option(
+                'adblock_auto_email_enabled',
+                1
+            )
+        ) {
+
+            self::report();
+        }
+    }
+
+    // ==========================================
+    // 12. EMAIL REPORT GENERATOR
+    // ==========================================
+
+    private static function report() {
+
+        $s = self::stats();
+
+        $pct = function ($a, $b) {
+
+            return $b
+                ? round(100 * $a / $b, 1)
+                : 0;
+        };
+
+        $message = "Traffic report for "
+            . get_bloginfo('name')
+            . "\n";
+
+        $message .= 'Cumulative since: '
+            . (
+                get_option('adblock_stat_start_date')
+                ?: 'Not recorded'
+            )
+            . "\n\n";
+
+        // Human visitors
+
+        $message .= "HUMAN VISITORS\n";
+
+        $message .= "Sessions: "
+            . $s['adblock_session_total']
+            . "\n";
+
+        $message .= "Pageviews: "
+            . $s['adblock_pv_total']
+            . "\n";
+
+        $message .= "AdBlock sessions: "
+            . $s['adblock_session_blocked']
+            . " ("
+            . $pct(
+                $s['adblock_session_blocked'],
+                $s['adblock_session_total']
+            )
+            . "%)\n";
+
+        $message .= "AdBlock pageviews: "
+            . $s['adblock_pv_blocked']
+            . " ("
+            . $pct(
+                $s['adblock_pv_blocked'],
+                $s['adblock_pv_total']
+            )
+            . "%)\n\n";
+
+        // Traditional bots
+
+        $message .= "TRADITIONAL BOTS\n";
+
+        $message .= "Sessions: "
+            . $s['adblock_normal_bot_sessions']
+            . "\n";
+
+        $message .= "Pageviews: "
+            . $s['adblock_normal_bot_pv']
+            . "\n\n";
+
+        // AI crawlers
+
+        $message .= "AI CRAWLERS\n";
+
+        $message .= "Sessions: "
+            . $s['adblock_ai_bot_sessions']
+            . "\n";
+
+        $message .= "Pageviews: "
+            . $s['adblock_ai_bot_pv']
+            . "\n";
+
+        return wp_mail(
+
+            get_option('admin_email'),
+
+            'Traffic Report - '
+                . get_bloginfo('name'),
+
+            $message
+        );
+    }
+
+    // ==========================================
+    // 13. DASHBOARD WIDGET
+    // ==========================================
+
+    public static function dashboard() {
+
+        if (!current_user_can('manage_options')) {
+            return;
+        }
+
+        wp_add_dashboard_widget(
+
+            'my_adblock_stats_widget',
+
+            'Traffic & AdBlock Statistics',
+
+            array(__CLASS__, 'widget')
+        );
+    }
+
+    public static function widget() {
+
+        if (!current_user_can('manage_options')) {
+            return;
+        }
+
+        $s = self::stats();
+
+        $ips = get_option(
+            'adblock_excluded_ips',
+            array()
+        );
+
+        if (!is_array($ips)) {
+            $ips = array();
+        }
+
+        // Report status message
+
+        if (isset($_GET['traffic_report'])) {
+
+            $result = sanitize_key(
+                wp_unslash($_GET['traffic_report'])
+            );
+
+            if ($result === 'sent') {
+
+                echo '<div class="notice notice-success inline"><p>Report submitted to WordPress mail.</p></div>';
+            }
+
+            if ($result === 'failed') {
+
+                echo '<div class="notice notice-error inline"><p>WordPress could not send the report.</p></div>';
+            }
+        }
+
+        // Tracking start date
+
+        echo '<p><strong>Tracking since:</strong> '
+            . esc_html(
+                get_option('adblock_stat_start_date')
+                ?: 'Not recorded'
+            )
+            . '</p>';
+
+        // Traffic statistics table
+
+        echo '<table class="widefat striped">';
+
+        echo '<thead><tr>';
+        echo '<th>Traffic</th>';
+        echo '<th>Sessions</th>';
+        echo '<th>Pageviews</th>';
+        echo '</tr></thead><tbody>';
+
+        $rows = array(
+
+            array(
+                'Human',
+                $s['adblock_session_total'],
+                $s['adblock_pv_total']
+            ),
+
+            array(
+                'Traditional bots',
+                $s['adblock_normal_bot_sessions'],
+                $s['adblock_normal_bot_pv']
+            ),
+
+            array(
+                'AI crawlers',
+                $s['adblock_ai_bot_sessions'],
+                $s['adblock_ai_bot_pv']
+            )
+        );
+
+        foreach ($rows as $row) {
+
+            echo '<tr>';
+
+            echo '<td>'
+                . esc_html($row[0])
+                . '</td>';
+
+            echo '<td>'
+                . esc_html(
+                    number_format_i18n($row[1])
+                )
+                . '</td>';
+
+            echo '<td>'
+                . esc_html(
+                    number_format_i18n($row[2])
+                )
+                . '</td>';
+
+            echo '</tr>';
+        }
+
+        echo '</tbody></table>';
+
+        // AdBlock percentages
+
+        $sp = $s['adblock_session_total']
+            ? round(
+                100 * $s['adblock_session_blocked']
+                / $s['adblock_session_total'],
+                1
+            )
+            : 0;
+
+        $pp = $s['adblock_pv_total']
+            ? round(
+                100 * $s['adblock_pv_blocked']
+                / $s['adblock_pv_total'],
+                1
+            )
+            : 0;
+
+        echo '<p><strong>Human AdBlock sessions:</strong> '
+            . esc_html(
+                $s['adblock_session_blocked']
+                . " ($sp%)"
+            )
+            . '</p>';
+
+        echo '<p><strong>Human AdBlock pageviews:</strong> '
+            . esc_html(
+                $s['adblock_pv_blocked']
+                . " ($pp%)"
+            )
+            . '</p>';
+
+        // Email settings and actions
+
+        echo '<hr><h3>Email Reports</h3>';
+
+        echo '<form method="post" action="'
+            . esc_url(admin_url('admin-post.php'))
+            . '">';
+
+        wp_nonce_field(
+            'traffic_adblock_settings'
+        );
+
+        echo '<input type="hidden" name="action" value="traffic_adblock_settings">';
+
+        echo '<p><label>';
+
+        echo '<input type="checkbox" name="auto_email" value="1" '
+            . checked(
+                (bool) get_option(
+                    'adblock_auto_email_enabled',
+                    1
+                ),
+                true,
+                false
+            )
+            . '> Send automatic daily emails';
+
+        echo '</label></p>';
+
+        echo '<button class="button" name="task" value="save">Save email setting</button> ';
+
+        echo '<button class="button" name="task" value="report">Send report now</button> ';
+
+        echo '<button class="button" name="task" value="reset" onclick="return confirm(\'Reset all counters?\')">Reset counters</button>';
+
+        echo '</form>';
+
+        // Excluded IP addresses
+
+        echo '<hr><h3>Excluded IPs</h3>';
+
+        echo '<p>Current IP: '
+            . esc_html(self::ip())
+            . '</p>';
+
+        self::ip_form(
+            'add',
+            '',
+            'Exclude current IP'
+        );
+
+        foreach ($ips as $ip) {
+
+            self::ip_form(
+                'remove',
+                $ip,
+                'Remove ' . $ip
+            );
+        }
+    }
+
+    // ==========================================
+    // 14. IP MANAGEMENT FORMS
+    // ==========================================
+
+    private static function ip_form(
+        $task,
+        $ip,
+        $label
+    ) {
+
+        echo '<form method="post" action="'
+            . esc_url(admin_url('admin-post.php'))
+            . '">';
+
+        wp_nonce_field(
+            'traffic_adblock_settings'
+        );
+
+        echo '<input type="hidden" name="action" value="traffic_adblock_settings">';
+
+        echo '<input type="hidden" name="ip" value="'
+            . esc_attr($ip)
+            . '">';
+
+        echo '<button class="button" name="task" value="'
+            . esc_attr($task)
+            . '">'
+            . esc_html($label)
+            . '</button>';
+
+        echo '</form>';
+    }
+
+    // ==========================================
+    // 15. DASHBOARD SETTINGS PROCESSING
+    // ==========================================
+
+    public static function settings() {
+
+        if (!current_user_can('manage_options')) {
+            wp_die('Access denied.');
+        }
+
+        check_admin_referer(
+            'traffic_adblock_settings'
+        );
+
+        $task = isset($_POST['task'])
+            ? sanitize_key(
+                wp_unslash($_POST['task'])
+            )
+            : '';
+
+        $redirect = admin_url('index.php');
+
+        // Save automatic email setting
+
+        if ($task === 'save') {
+
+            update_option(
+
+                'adblock_auto_email_enabled',
+
+                isset($_POST['auto_email'])
+                    ? 1
+                    : 0
+            );
+
+            self::schedule();
+
+        }
+
+        // Send manual report
+
+        elseif ($task === 'report') {
+
+            $redirect = add_query_arg(
+
+                'traffic_report',
+
+                self::report()
+                    ? 'sent'
+                    : 'failed',
+
+                $redirect
+            );
+
+        }
+
+        // Reset all counters
+
+        elseif ($task === 'reset') {
+
+            foreach (self::OPTIONS as $key) {
+
+                update_option(
+                    $key,
+                    0,
+                    false
+                );
+            }
+
+            update_option(
+
+                'adblock_stat_start_date',
+
+                current_time('mysql')
+            );
+
+        }
+
+        // Manage excluded IP addresses
+
+        elseif (
+            $task === 'add'
+            || $task === 'remove'
+        ) {
+
+            $ips = get_option(
+                'adblock_excluded_ips',
+                array()
+            );
+
+            if (!is_array($ips)) {
+                $ips = array();
+            }
+
+            if (
+                $task === 'add'
+                && self::ip() !== ''
+                && !in_array(
+                    self::ip(),
+                    $ips,
+                    true
+                )
+            ) {
+
+                $ips[] = self::ip();
+            }
+
+            if (
+                $task === 'remove'
+                && isset($_POST['ip'])
+            ) {
+
+                $ips = array_values(
+
+                    array_diff(
+
+                        $ips,
+
+                        array(
+
+                            sanitize_text_field(
+                                wp_unslash($_POST['ip'])
+                            )
+                        )
+                    )
+                );
+            }
+
+            update_option(
+                'adblock_excluded_ips',
+                $ips
+            );
+        }
+
+        wp_safe_redirect($redirect);
+
+        exit;
+    }
+
+    // ==========================================
+    // 16. PLUGIN DEACTIVATION
+    // ==========================================
+
+    public static function deactivate() {
+
+        wp_clear_scheduled_hook(
+            self::CRON
+        );
+
+        // Preserve statistics and excluded IP addresses.
+    }
 }
+
+// ==========================================
+// 17. START TRACKING
+// ==========================================
+
+Traffic_Adblock_Statistics::init();
+
+register_deactivation_hook(
+    __FILE__,
+    array('Traffic_Adblock_Statistics', 'deactivate')
+);
