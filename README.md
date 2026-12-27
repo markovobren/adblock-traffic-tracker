@@ -11,9 +11,9 @@ All statistics are stored locally in WordPress without relying on external analy
 - **AI Crawler Detection:** Recognizes common AI crawlers, including GPTBot, OAI-SearchBot, ClaudeBot, and PerplexityBot.
 - **Human Traffic Filtering:** Keeps recognized bots, logged-in administrators, and excluded IP addresses out of human visitor statistics.
 - **AdBlock Detection:** Detects likely AdBlock usage among human visitors and calculates blocking percentages for sessions and pageviews.
-- **AJAX-Based Human Tracking:** Uses lightweight JavaScript and asynchronous requests to record human visitor activity.
+- **AJAX-Based Human Tracking:** Uses lightweight JavaScript (`XMLHttpRequest`) and asynchronous requests to record human visitor activity.
 - **Server-Side Bot Tracking:** Records traditional bot and AI crawler activity without requiring JavaScript.
-- **30-Minute Session Timeout:** Estimates new sessions after 30 minutes of inactivity.
+- **Tab-Based Human Sessions & 30-Minute Bot Timeout:** Tracks human sessions per browser tab using `sessionStorage` (restored from v2.1.0), while bot sessions are estimated using a 30-minute inactivity window.
 - **Admin Dashboard Widget:** Displays traffic breakdowns, AdBlock statistics, and session and pageview totals.
 - **IP Exclusion Management:** Allows administrators to add and remove excluded IP addresses directly from the dashboard.
 - **Configurable Daily Email Reports:** Enable or disable automated reports from the dashboard using the built-in WP-Cron system.
@@ -60,15 +60,15 @@ Reports contain cumulative statistics since tracking began or the counters were 
 
 ### Human Visitors
 
-Human traffic is tracked through JavaScript and AJAX requests. Sessions are estimated using browser storage and a 30-minute inactivity window.
+Human traffic is tracked through JavaScript (`XMLHttpRequest`) and AJAX requests. Sessions are tracked per browser tab using `sessionStorage` (`adblock_session_checked`), matching the v2.1.0 behavior to avoid inflated counts from unrecognized automated traffic.
 
 ### Traditional Bots and AI Crawlers
 
-Recognized crawlers are tracked server-side. Bot sessions are estimated using the IP address and User-Agent combination, with a 30-minute inactivity window.
+Recognized crawlers are tracked server-side. Bot sessions are estimated using the IP address and User-Agent combination, with a 30-minute inactivity window via WordPress transients.
 
 ### AdBlock Detection
 
-AdBlock detection applies only to human visitor statistics. Traditional bots and AI crawlers have independent counters and are excluded from AdBlock percentages.
+AdBlock detection applies only to human visitor statistics using a DOM bait element check after a 300ms delay. Traditional bots and AI crawlers have independent counters and are excluded from AdBlock percentages.
 
 ## Important Notes
 
@@ -90,6 +90,12 @@ If you previously used AdBlock Traffic Tracker through Code Snippets:
 Avoid running the plugin and the previous snippet simultaneously.
 
 ## Changelog
+
+### 3.1.1
+
+- Restored v2.1.0 `sessionStorage` and `XMLHttpRequest`-based human visitor tracking logic to prevent unrecognized bots from inflating human visit counts.
+- Added additional traditional bot signatures (`twitterbot`, `telegrambot`, `yandexbot`, `duckduckbot`, `baiduspider`).
+- Preserved separate traditional bot and AI crawler tracking, 30-minute bot session timeouts, dashboard widget, and email report controls.
 
 ### 3.1.0
 
