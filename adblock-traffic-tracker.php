@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       AdBlock Traffic Tracker
  * Plugin URI:        https://github.com/markovobren/adblock-traffic-tracker
- * Description:       Tracks verified human visitors and AdBlock usage in WordPress with daily (midnight-to-midnight), previous-day, and cumulative reports.
- * Version:           3.0.0
+ * Description:       Tracks human visitors and AdBlock usage in WordPress with daily (midnight-to-midnight), previous-day, and cumulative reports.
+ * Version:           3.0.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Obren Markov
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) {
 
 final class AdBlock_Traffic_Tracker {
 
-    const VERSION = '3.0.0';
+    const VERSION = '3.0.1';
 
     const CRON_HOOK = 'att_daily_email_report_event';
     const AJAX_ACTION = 'att_log_human_stats';
@@ -34,7 +34,7 @@ final class AdBlock_Traffic_Tracker {
     const OPTION_CURRENT_DAY    = 'att_stats_current_day';
     const OPTION_LAST_DAY_STATS = 'att_stats_last_day';
     const OPTION_LAST_SENT_DAY  = 'att_last_sent_day';
-    const OPTION_EXCLUDED_IPS   = 'adblock_excluded_ips'; // Kept compatible with v2.1.0
+    const OPTION_EXCLUDED_IPS   = 'adblock_excluded_ips';
 
     public static function init() {
         register_activation_hook(__FILE__, array(__CLASS__, 'activate'));
@@ -99,13 +99,12 @@ final class AdBlock_Traffic_Tracker {
             return;
         }
 
-        // One-time migration of legacy v2.1.0 cumulative counters if v3 options do not exist yet.
         if (get_option(self::OPTION_TOTAL_STATS, null) === null) {
-            $legacy_pv_total      = (int) get_option('adblock_pv_total', 0);
-            $legacy_pv_blocked    = (int) get_option('adblock_pv_blocked', 0);
-            $legacy_sess_total    = (int) get_option('adblock_session_total', 0);
-            $legacy_sess_blocked  = (int) get_option('adblock_session_blocked', 0);
-            $legacy_start         = get_option('adblock_stat_start_date', '');
+            $legacy_pv_total     = (int) get_option('adblock_pv_total', 0);
+            $legacy_pv_blocked   = (int) get_option('adblock_pv_blocked', 0);
+            $legacy_sess_total   = (int) get_option('adblock_session_total', 0);
+            $legacy_sess_blocked = (int) get_option('adblock_session_blocked', 0);
+            $legacy_start        = get_option('adblock_stat_start_date', '');
 
             if ($legacy_pv_total > 0 || $legacy_sess_total > 0) {
                 $migrated = array(
@@ -278,7 +277,7 @@ final class AdBlock_Traffic_Tracker {
     }
 
     /**
-     * Strict server-side eligibility check for human traffic.
+     * Balanced server-side eligibility check for human traffic.
      */
     private static function passes_server_human_checks() {
         if (
@@ -298,7 +297,6 @@ final class AdBlock_Traffic_Tracker {
             return false;
         }
 
-        // Exclude known synthetic/prefetch requests.
         $purpose = strtolower((string) (wp_unslash($_SERVER['HTTP_PURPOSE'] ?? $_SERVER['HTTP_X_PURPOSE'] ?? $_SERVER['HTTP_SEC_PURPOSE'] ?? '')));
         if ($purpose !== '' && (strpos($purpose, 'prefetch') !== false || strpos($purpose, 'preview') !== false)) {
             return false;
@@ -310,14 +308,7 @@ final class AdBlock_Traffic_Tracker {
         }
 
         $ua = strtolower(trim((string) (wp_unslash($_SERVER['HTTP_USER_AGENT'] ?? ''))));
-        if ($ua === '' || strlen($ua) < 15) {
-            return false;
-        }
-
-        // Real browsers almost always send Accept-Language and Accept.
-        $accept_lang = trim((string) (wp_unslash($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '')));
-        $accept      = trim((string) (wp_unslash($_SERVER['HTTP_ACCEPT'] ?? '')));
-        if ($accept_lang === '' || $accept === '') {
+        if ($ua === '' || strlen($ua) < 12) {
             return false;
         }
 
@@ -371,28 +362,12 @@ final class AdBlock_Traffic_Tracker {
                 }
             } catch (e) {}
 
-            // Reject obvious automation / headless environments.
+            // Reject obvious automation / headless browsers.
             if (navigator.webdriver === true) {
                 return;
             }
-            if (!window.screen || window.screen.width < 200 || window.screen.height < 200) {
-                return;
-            }
-            if (window.innerWidth <= 0 || window.innerHeight <= 0) {
-                return;
-            }
 
-            var interacted = false;
             var sent = false;
-
-            function markInteraction() {
-                interacted = true;
-            }
-
-            var events = ['pointerdown', 'keydown', 'wheel', 'touchstart', 'scroll'];
-            for (var i = 0; i < events.length; i++) {
-                window.addEventListener(events[i], markInteraction, { passive: true, once: true });
-            }
 
             function detectAdBlock() {
                 var bait = document.createElement('div');
@@ -426,7 +401,7 @@ final class AdBlock_Traffic_Tracker {
             }
 
             function sendStats() {
-                if (sent || !interacted) {
+                if (sent) {
                     return;
                 }
                 sent = true;
@@ -439,7 +414,7 @@ final class AdBlock_Traffic_Tracker {
                         sessionStorage.setItem('att_session_checked', '1');
                     }
                 } catch (e) {
-                    isNewSession = false;
+                    isNewSession = true;
                 }
 
                 var body = 'action=' + encodeURIComponent('<?php echo esc_js($action); ?>')
@@ -447,38 +422,14 @@ final class AdBlock_Traffic_Tracker {
                     + '&blocked=' + (isBlocked ? '1' : '0')
                     + '&is_session=' + (isNewSession ? '1' : '0');
 
-                if (navigator.sendBeacon) {
-                    var blob = new Blob([body], { type: 'application/x-www-form-urlencoded; charset=UTF-8' });
-                    if (navigator.sendBeacon('<?php echo esc_url_raw($ajax_url); ?>', blob)) {
-                        return;
-                    }
-                }
-
                 var xhr = new XMLHttpRequest();
                 xhr.open('POST', '<?php echo esc_url_raw($ajax_url); ?>', true);
                 xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
                 xhr.send(body);
             }
 
-            // Require at least 1.5s on page + real interaction (or fallback after 8s if interacted).
-            var timer = window.setTimeout(function() {
-                if (interacted) {
-                    sendStats();
-                } else {
-                    var fallback = function() {
-                        window.clearTimeout(fallbackTimer);
-                        sendStats();
-                    };
-                    var fallbackTimer = window.setTimeout(function() {
-                        for (var j = 0; j < events.length; j++) {
-                            window.removeEventListener(events[j], fallback);
-                        }
-                    }, 25000);
-                    for (var j = 0; j < events.length; j++) {
-                        window.addEventListener(events[j], fallback, { passive: true, once: true });
-                    }
-                }
-            }, 1500);
+            // Short delay so CSS/filter-list AdBlock rules finish applying on real visits.
+            window.setTimeout(sendStats, 350);
         })();
         </script>
         <?php
@@ -500,15 +451,14 @@ final class AdBlock_Traffic_Tracker {
         }
 
         $ua = strtolower(trim((string) (wp_unslash($_SERVER['HTTP_USER_AGENT'] ?? ''))));
-        if ($ua === '' || strlen($ua) < 15) {
+        if ($ua === '' || strlen($ua) < 12) {
             wp_send_json_success();
         }
 
-        // Basic rate-limiting per IP to block flood scripts.
         if ($ip !== '') {
             $rate_key = 'att_rl_' . md5($ip);
             $hits     = (int) get_transient($rate_key);
-            if ($hits > 60) {
+            if ($hits > 120) {
                 wp_send_json_success();
             }
             set_transient($rate_key, $hits + 1, MINUTE_IN_SECONDS);
@@ -530,18 +480,18 @@ final class AdBlock_Traffic_Tracker {
         ));
         $cur_counts = self::normalize_counts($current['counts'] ?? array());
 
-        $total['pv_total']     += 1;
+        $total['pv_total']      += 1;
         $cur_counts['pv_total'] += 1;
         if ($is_blocked) {
-            $total['pv_blocked']     += 1;
+            $total['pv_blocked']      += 1;
             $cur_counts['pv_blocked'] += 1;
         }
 
         if ($is_session) {
-            $total['sessions_total']     += 1;
+            $total['sessions_total']      += 1;
             $cur_counts['sessions_total'] += 1;
             if ($is_blocked) {
-                $total['sessions_blocked']     += 1;
+                $total['sessions_blocked']      += 1;
                 $cur_counts['sessions_blocked'] += 1;
             }
         }
@@ -587,7 +537,7 @@ final class AdBlock_Traffic_Tracker {
     }
 
     private static function format_counts_lines($counts) {
-        $c = self::normalize_counts($counts);
+        $c      = self::normalize_counts($counts);
         $s_pct  = $c['sessions_total'] > 0 ? round(($c['sessions_blocked'] / $c['sessions_total']) * 100, 1) : 0;
         $pv_pct = $c['pv_total'] > 0 ? round(($c['pv_blocked'] / $c['pv_total']) * 100, 1) : 0;
 
@@ -610,6 +560,10 @@ final class AdBlock_Traffic_Tracker {
     }
 
     private static function send_report_email($mode = 'manual') {
+        if ($mode === 'auto' && !(bool) get_option(self::OPTION_AUTO_EMAIL, 1)) {
+            return false;
+        }
+
         $start_date = get_option(self::OPTION_START_DATE) ?: 'Not recorded';
         $sent_at    = wp_date('Y-m-d H:i:s T', time(), self::server_timezone());
         $recipient  = self::report_recipient();
@@ -649,6 +603,7 @@ final class AdBlock_Traffic_Tracker {
 
     public static function automatic_report() {
         if (!(bool) get_option(self::OPTION_AUTO_EMAIL, 1)) {
+            wp_clear_scheduled_hook(self::CRON_HOOK);
             return;
         }
         self::send_report_email('auto');
@@ -680,8 +635,8 @@ final class AdBlock_Traffic_Tracker {
         $report_email = (string) get_option(self::OPTION_REPORT_EMAIL, '');
         $active_email = self::report_recipient();
 
-        $current_ip   = self::get_user_ip();
-        $excluded_ips = self::get_excluded_ips();
+        $current_ip             = self::get_user_ip();
+        $excluded_ips           = self::get_excluded_ips();
         $is_current_ip_excluded = ($current_ip !== '' && in_array($current_ip, $excluded_ips, true));
 
         $total    = self::normalize_counts(get_option(self::OPTION_TOTAL_STATS, self::empty_counts()));
@@ -707,11 +662,11 @@ final class AdBlock_Traffic_Tracker {
             );
             if (isset($map[$notice])) {
                 printf(
-                    '<div class="notice %s inline"><p>%s</p></div>',
+                    '<div id="att-admin-notice" class="notice %s inline is-dismissible"><p>%s</p><button type="button" class="notice-dismiss" aria-label="Dismiss this notice"><span class="screen-reader-text">Dismiss this notice.</span></button></div>',
                     esc_attr($map[$notice][0]),
                     esc_html($map[$notice][1])
                 );
-                echo '<script>(function(){if(window.history&&window.history.replaceState){var u=new URL(window.location.href);u.searchParams.delete("att_notice");window.history.replaceState({},document.title,u.toString());}})();</script>';
+                echo '<script>(function(){if(window.history&&window.history.replaceState){var u=new URL(window.location.href);u.searchParams.delete("att_notice");window.history.replaceState({},document.title,u.toString());}var el=document.getElementById("att-admin-notice");if(el){var btn=el.querySelector(".notice-dismiss");if(btn){btn.addEventListener("click",function(){el.remove();});}}})();</script>';
             }
         }
 
@@ -733,7 +688,6 @@ final class AdBlock_Traffic_Tracker {
             $total
         );
 
-        // Main settings, refresh, email & reset form
         echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
         wp_nonce_field('att_settings_action');
         echo '<input type="hidden" name="action" value="att_settings">';
@@ -769,7 +723,6 @@ final class AdBlock_Traffic_Tracker {
 
         echo '</form>';
 
-        // IP exclusion management (preserved across resets)
         echo '<hr><h4>Excluded IP Addresses</h4>';
         echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="margin-bottom:8px;">';
         wp_nonce_field('att_settings_action');
@@ -806,9 +759,9 @@ final class AdBlock_Traffic_Tracker {
     }
 
     private static function render_stats_table($title, $counts) {
-        $c = self::normalize_counts($counts);
-        $s_no  = max(0, $c['sessions_total'] - $c['sessions_blocked']);
-        $pv_no = max(0, $c['pv_total'] - $c['pv_blocked']);
+        $c      = self::normalize_counts($counts);
+        $s_no   = max(0, $c['sessions_total'] - $c['sessions_blocked']);
+        $pv_no  = max(0, $c['pv_total'] - $c['pv_blocked']);
         $s_pct  = $c['sessions_total'] > 0 ? round(($c['sessions_blocked'] / $c['sessions_total']) * 100, 1) : 0;
         $pv_pct = $c['pv_total'] > 0 ? round(($c['pv_blocked'] / $c['pv_total']) * 100, 1) : 0;
 
