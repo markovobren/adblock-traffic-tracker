@@ -23,6 +23,12 @@ A WordPress plugin that tracks human visitors and AdBlock usage locally, with mi
 - Full-page caching and CDN caching may affect server-side filtering, while `admin-ajax.php` handles client-side reporting.
 
 ## Changelog
+
+### 3.0.2
+- Switched pageview reporting to `navigator.sendBeacon` (with `XMLHttpRequest` fallback) and lowered the initial delay to `250ms` so fast navigations do not drop pageviews.
+- Added `pageshow` (`event.persisted`) handling to count BFcache (Back/Forward) page restorations as pageviews.
+- Added a short transient lock in `handle_ajax_log()` to reduce lost increments during concurrent requests.
+
 ### 3.0.1
 - Added dismissible `notice-dismiss` close button to dashboard notices with `att_notice` URL cleanup via `history.replaceState` after render.
 - Hardened the automatic daily email guard so reports are skipped and the cron hook is cleared when automatic daily reports are disabled.
