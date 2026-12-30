@@ -3,7 +3,7 @@
  * Plugin Name:       AdBlock Traffic Tracker
  * Plugin URI:        https://github.com/markovobren/adblock-traffic-tracker
  * Description:       Tracks human visitors and AdBlock usage in WordPress with daily (midnight-to-midnight), previous-day, and cumulative reports.
- * Version:           3.0.1
+ * Version:           3.0.2
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Obren Markov
@@ -20,9 +20,9 @@ if (!defined('ABSPATH')) {
 
 final class AdBlock_Traffic_Tracker {
 
-    const VERSION = '3.0.1';
+    const VERSION = '3.0.2';
 
-    const CRON_HOOK = 'att_daily_email_report_event';
+    const CRON_HOOK   = 'att_daily_email_report_event';
     const AJAX_ACTION = 'att_log_human_stats';
 
     const OPTION_DB_VERSION     = 'att_db_version';
@@ -378,7 +378,9 @@ final class AdBlock_Traffic_Tracker {
                 return;
             }
 
-            var sent = false;
+            var endpoint = '<?php echo esc_url_raw($ajax_url); ?>';
+            var actionName = '<?php echo esc_js($action); ?>';
+            var nonceVal = '<?php echo esc_js($nonce); ?>';
 
             function detectAdBlock() {
                 var bait = document.createElement('div');
@@ -411,35 +413,52 @@ final class AdBlock_Traffic_Tracker {
                 return blocked;
             }
 
-            function sendStats() {
-                if (sent) {
-                    return;
-                }
-                sent = true;
-
+            function sendStats(forcePvOnly) {
                 var isBlocked = detectAdBlock();
-                var isNewSession = true;
-                try {
-                    isNewSession = !sessionStorage.getItem('att_session_checked');
-                    if (isNewSession) {
-                        sessionStorage.setItem('att_session_checked', '1');
+                var isNewSession = false;
+
+                if (!forcePvOnly) {
+                    try {
+                        isNewSession = !sessionStorage.getItem('att_session_checked');
+                        if (isNewSession) {
+                            sessionStorage.setItem('att_session_checked', '1');
+                        }
+                    } catch (e) {
+                        isNewSession = true;
                     }
-                } catch (e) {
-                    isNewSession = true;
                 }
 
-                var body = 'action=' + encodeURIComponent('<?php echo esc_js($action); ?>')
-                    + '&nonce=' + encodeURIComponent('<?php echo esc_js($nonce); ?>')
+                var body = 'action=' + encodeURIComponent(actionName)
+                    + '&nonce=' + encodeURIComponent(nonceVal)
                     + '&blocked=' + (isBlocked ? '1' : '0')
                     + '&is_session=' + (isNewSession ? '1' : '0');
 
+                if (navigator.sendBeacon) {
+                    var blob = new Blob([body], { type: 'application/x-www-form-urlencoded; charset=UTF-8' });
+                    if (navigator.sendBeacon(endpoint, blob)) {
+                        return;
+                    }
+                }
+
                 var xhr = new XMLHttpRequest();
-                xhr.open('POST', '<?php echo esc_url_raw($ajax_url); ?>', true);
+                xhr.open('POST', endpoint, true);
                 xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
                 xhr.send(body);
             }
 
-            window.setTimeout(sendStats, 350);
+            // Initial pageview + session check after brief delay for AdBlock CSS rules.
+            window.setTimeout(function() {
+                sendStats(false);
+            }, 250);
+
+            // Count BFcache (Back/Forward) page restorations as a new pageview of the existing session.
+            window.addEventListener('pageshow', function(event) {
+                if (event.persisted) {
+                    window.setTimeout(function() {
+                        sendStats(true);
+                    }, 150);
+                }
+            });
         })();
         </script>
         <?php
@@ -468,7 +487,7 @@ final class AdBlock_Traffic_Tracker {
             wp_send_json_error('invalid_origin', 403);
         }
 
-        // Do not hard-block when full-page cache serves an expired nonce; still reject forged non-empty bad tokens.
+        // Do not hard-block when full-page cache serves an expired nonce; still reject forged non-empty bad tokens without Referer.
         $nonce = isset($_POST['nonce']) ? sanitize_text_field(wp_unslash($_POST['nonce'])) : '';
         if ($nonce !== '' && wp_verify_nonce($nonce, 'att_human_nonce') === false) {
             $referer = isset($_SERVER['HTTP_REFERER']) ? (string) wp_unslash($_SERVER['HTTP_REFERER']) : '';
@@ -506,40 +525,53 @@ final class AdBlock_Traffic_Tracker {
         $is_blocked = isset($_POST['blocked']) && $_POST['blocked'] === '1';
         $is_session = isset($_POST['is_session']) && $_POST['is_session'] === '1';
 
-        self::maybe_rollover_day();
-
-        if (!get_option(self::OPTION_START_DATE)) {
-            update_option(self::OPTION_START_DATE, current_time('mysql'), false);
+        // Short transient lock to reduce lost increments on concurrent pageviews.
+        $lock_key = 'att_stats_lock';
+        $tries    = 0;
+        while (get_transient($lock_key) && $tries < 5) {
+            usleep(50000);
+            $tries++;
         }
+        set_transient($lock_key, 1, 2);
 
-        $total   = self::normalize_counts(get_option(self::OPTION_TOTAL_STATS, self::empty_counts()));
-        $current = get_option(self::OPTION_CURRENT_DAY, array(
-            'date'   => self::server_date_key(),
-            'counts' => self::empty_counts(),
-        ));
-        $cur_counts = self::normalize_counts($current['counts'] ?? array());
+        try {
+            self::maybe_rollover_day();
 
-        $total['pv_total']      += 1;
-        $cur_counts['pv_total'] += 1;
-        if ($is_blocked) {
-            $total['pv_blocked']      += 1;
-            $cur_counts['pv_blocked'] += 1;
-        }
-
-        if ($is_session) {
-            $total['sessions_total']      += 1;
-            $cur_counts['sessions_total'] += 1;
-            if ($is_blocked) {
-                $total['sessions_blocked']      += 1;
-                $cur_counts['sessions_blocked'] += 1;
+            if (!get_option(self::OPTION_START_DATE)) {
+                update_option(self::OPTION_START_DATE, current_time('mysql'), false);
             }
-        }
 
-        update_option(self::OPTION_TOTAL_STATS, $total, false);
-        update_option(self::OPTION_CURRENT_DAY, array(
-            'date'   => $current['date'] ?? self::server_date_key(),
-            'counts' => $cur_counts,
-        ), false);
+            $total   = self::normalize_counts(get_option(self::OPTION_TOTAL_STATS, self::empty_counts()));
+            $current = get_option(self::OPTION_CURRENT_DAY, array(
+                'date'   => self::server_date_key(),
+                'counts' => self::empty_counts(),
+            ));
+            $cur_counts = self::normalize_counts($current['counts'] ?? array());
+
+            $total['pv_total']      += 1;
+            $cur_counts['pv_total'] += 1;
+            if ($is_blocked) {
+                $total['pv_blocked']      += 1;
+                $cur_counts['pv_blocked'] += 1;
+            }
+
+            if ($is_session) {
+                $total['sessions_total']      += 1;
+                $cur_counts['sessions_total'] += 1;
+                if ($is_blocked) {
+                    $total['sessions_blocked']      += 1;
+                    $cur_counts['sessions_blocked'] += 1;
+                }
+            }
+
+            update_option(self::OPTION_TOTAL_STATS, $total, false);
+            update_option(self::OPTION_CURRENT_DAY, array(
+                'date'   => $current['date'] ?? self::server_date_key(),
+                'counts' => $cur_counts,
+            ), false);
+        } finally {
+            delete_transient($lock_key);
+        }
 
         wp_send_json_success();
     }
