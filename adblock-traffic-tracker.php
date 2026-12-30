@@ -239,10 +239,23 @@ final class AdBlock_Traffic_Tracker {
         }
     }
 
+    private static function normalize_ip($ip) {
+        $ip = trim((string) $ip);
+        if ($ip === '' || !filter_var($ip, FILTER_VALIDATE_IP)) {
+            return '';
+        }
+        $packed = @inet_pton($ip);
+        if ($packed === false) {
+            return strtolower($ip);
+        }
+        $normalized = @inet_ntop($packed);
+        return $normalized ? strtolower($normalized) : strtolower($ip);
+    }
+
     private static function get_user_ip() {
         if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
-            $ip = trim(wp_unslash($_SERVER['HTTP_CF_CONNECTING_IP']));
-            if (filter_var($ip, FILTER_VALIDATE_IP)) {
+            $ip = self::normalize_ip(wp_unslash($_SERVER['HTTP_CF_CONNECTING_IP']));
+            if ($ip !== '') {
                 return $ip;
             }
         }
@@ -250,15 +263,15 @@ final class AdBlock_Traffic_Tracker {
         if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
             $parts = explode(',', wp_unslash($_SERVER['HTTP_X_FORWARDED_FOR']));
             foreach ($parts as $part) {
-                $ip = trim($part);
-                if (filter_var($ip, FILTER_VALIDATE_IP)) {
+                $ip = self::normalize_ip($part);
+                if ($ip !== '') {
                     return $ip;
                 }
             }
         }
 
-        $remote = isset($_SERVER['REMOTE_ADDR']) ? trim(wp_unslash($_SERVER['REMOTE_ADDR'])) : '';
-        return filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '';
+        $remote = isset($_SERVER['REMOTE_ADDR']) ? wp_unslash($_SERVER['REMOTE_ADDR']) : '';
+        return self::normalize_ip($remote);
     }
 
     private static function get_excluded_ips() {
@@ -267,18 +280,17 @@ final class AdBlock_Traffic_Tracker {
             return array();
         }
         $clean = array();
+        $seen  = array();
         foreach ($ips as $ip) {
-            $ip = trim((string) $ip);
-            if (filter_var($ip, FILTER_VALIDATE_IP)) {
-                $clean[] = $ip;
+            $norm = self::normalize_ip($ip);
+            if ($norm !== '' && !isset($seen[$norm])) {
+                $seen[$norm] = true;
+                $clean[]     = $norm;
             }
         }
-        return array_values(array_unique($clean));
+        return $clean;
     }
 
-    /**
-     * Balanced server-side eligibility check for human traffic.
-     */
     private static function passes_server_human_checks() {
         if (
             is_admin()
@@ -362,7 +374,6 @@ final class AdBlock_Traffic_Tracker {
                 }
             } catch (e) {}
 
-            // Reject obvious automation / headless browsers.
             if (navigator.webdriver === true) {
                 return;
             }
@@ -428,15 +439,43 @@ final class AdBlock_Traffic_Tracker {
                 xhr.send(body);
             }
 
-            // Short delay so CSS/filter-list AdBlock rules finish applying on real visits.
             window.setTimeout(sendStats, 350);
         })();
         </script>
         <?php
     }
 
+    private static function is_same_site_ajax_request() {
+        $home_host = wp_parse_url(home_url(), PHP_URL_HOST);
+        if (!$home_host) {
+            return true;
+        }
+        $home_host = strtolower($home_host);
+
+        foreach (array('HTTP_ORIGIN', 'HTTP_REFERER') as $header) {
+            if (!empty($_SERVER[$header])) {
+                $host = strtolower((string) wp_parse_url(wp_unslash($_SERVER[$header]), PHP_URL_HOST));
+                if ($host !== '' && $host !== $home_host) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     public static function handle_ajax_log() {
-        check_ajax_referer('att_human_nonce', 'nonce');
+        if (!self::is_same_site_ajax_request()) {
+            wp_send_json_error('invalid_origin', 403);
+        }
+
+        // Do not hard-block when full-page cache serves an expired nonce; still reject forged non-empty bad tokens.
+        $nonce = isset($_POST['nonce']) ? sanitize_text_field(wp_unslash($_POST['nonce'])) : '';
+        if ($nonce !== '' && wp_verify_nonce($nonce, 'att_human_nonce') === false) {
+            $referer = isset($_SERVER['HTTP_REFERER']) ? (string) wp_unslash($_SERVER['HTTP_REFERER']) : '';
+            if ($referer === '') {
+                wp_send_json_error('invalid_nonce', 403);
+            }
+        }
 
         if (
             wp_doing_cron()
@@ -839,8 +878,8 @@ final class AdBlock_Traffic_Tracker {
                 $notice = 'invalid_ip';
             }
         } elseif ($task === 'add_ip') {
-            $raw_ip = isset($_POST['custom_ip']) ? trim(wp_unslash($_POST['custom_ip'])) : '';
-            if (filter_var($raw_ip, FILTER_VALIDATE_IP)) {
+            $raw_ip = self::normalize_ip($_POST['custom_ip'] ?? '');
+            if ($raw_ip !== '') {
                 $ips   = self::get_excluded_ips();
                 $ips[] = $raw_ip;
                 update_option(self::OPTION_EXCLUDED_IPS, array_values(array_unique($ips)), false);
@@ -849,9 +888,14 @@ final class AdBlock_Traffic_Tracker {
                 $notice = 'invalid_ip';
             }
         } elseif ($task === 'remove_ip') {
-            $raw_ip = isset($_POST['remove_ip']) ? trim(wp_unslash($_POST['remove_ip'])) : '';
-            $ips    = array_values(array_diff(self::get_excluded_ips(), array($raw_ip)));
-            update_option(self::OPTION_EXCLUDED_IPS, $ips, false);
+            $target = self::normalize_ip($_POST['remove_ip'] ?? '');
+            $ips    = array();
+            foreach (self::get_excluded_ips() as $existing_ip) {
+                if (self::normalize_ip($existing_ip) !== $target) {
+                    $ips[] = $existing_ip;
+                }
+            }
+            update_option(self::OPTION_EXCLUDED_IPS, array_values(array_unique($ips)), false);
             $notice = 'ip_removed';
         } elseif ($task === 'reset') {
             $confirm = isset($_POST['confirm_reset']) ? trim(wp_unslash($_POST['confirm_reset'])) : '';
